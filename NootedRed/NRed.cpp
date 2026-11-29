@@ -20,6 +20,8 @@
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <IOKit/IOTypes.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <KernelDisplayEvidence.hpp>
@@ -98,6 +100,53 @@ void NRed::init()
         nullptr);
 }
 
+// ---- GMMU 上下文只读探针（NV: 定位 VM Protection Fault @0x400001000 VMID4）----
+// 寄存器偏移取自 Linux amdgpu gc_9_0_offset.h（GFXHUB 块，每 context stride 2）：
+//   CNTL 0x880+vm / PDB 0x8EB+2vm / START 0x90B+2vm / END 0x92B+2vm（各 LO32,HI32）
+static thread_call_t g_vmProbeCall{nullptr};
+static UInt32         g_vmProbeTicks{0};
+
+static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)
+{
+    NRed::singleton().vmProbeDump("tick");
+    if (++g_vmProbeTicks < 80 && g_vmProbeCall != nullptr) {
+        UInt64 deadline{0};
+        clock_interval_to_deadline(2, kSecondScale, &deadline);
+        thread_call_enter_delayed(g_vmProbeCall, deadline);
+    }
+}
+
+void NRed::vmProbeDump(const char* const tag)
+{
+    if (this->rmmioPtr == nullptr) { return; }
+    for (UInt32 vm = 0; vm <= 7; vm++) {
+        const auto cntl    = this->readReg32(GC_BASE_0 + 0x880 + vm);
+        const auto baseLo  = this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
+        const auto baseHi  = this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm);
+        const auto startLo = this->readReg32(GC_BASE_0 + 0x90B + 2 * vm);
+        const auto startHi = this->readReg32(GC_BASE_0 + 0x90C + 2 * vm);
+        const auto endLo   = this->readReg32(GC_BASE_0 + 0x92B + 2 * vm);
+        const auto endHi   = this->readReg32(GC_BASE_0 + 0x92C + 2 * vm);
+        SYSLOG("NRed", "vmprobe[%s] vm=%u cntl=0x%08X pdb=0x%08X%08X win=0x%08X%08X..0x%08X%08X", tag, vm, cntl, baseHi,
+               baseLo, startHi, startLo, endHi, endLo);
+        if (vm == 4) {
+            this->setProp32("NRedVmProbe4PdbLo", baseLo);
+            this->setProp32("NRedVmProbe4PdbHi", baseHi);
+            this->setProp32("NRedVmProbe4WinLo", startLo);
+            this->setProp32("NRedVmProbe4WinHi", endLo);
+            this->setProp32("NRedVmProbe4Cntl", cntl);
+        } else if (vm == 5) {
+            this->setProp32("NRedVmProbe5PdbLo", baseLo);
+            this->setProp32("NRedVmProbe5PdbHi", baseHi);
+            this->setProp32("NRedVmProbe5WinLo", startLo);
+            this->setProp32("NRedVmProbe5WinHi", endLo);
+            this->setProp32("NRedVmProbe5Cntl", cntl);
+        }
+    }
+    SYSLOG("NRed", "vmprobe[%s] fbOffset=0x%llX fbOffReg=0x%08X", tag, this->fbOffset,
+           this->readReg32(GC_BASE_0 + MC_VM_FB_OFFSET));
+}
+
 void NRed::hwLateInit()
 {
     if (this->rmmio != nullptr) { return; }
@@ -125,6 +174,15 @@ void NRed::hwLateInit()
     }
     SYSLOG("NRed", "hwLateInit: fbOffset=0x%llX devRevision=0x%X pciRevision=0x%X", this->fbOffset,
            this->devRevision, this->pciRevision);
+
+    // ---- GMMU 探针：启动打一次，之后每 2s 一次共 80 次（覆盖 GL 首次 3D 提交/挂死窗口）----
+    this->vmProbeDump("boot");
+    g_vmProbeCall = thread_call_allocate(nredVmProbeTick, nullptr);
+    if (g_vmProbeCall != nullptr) {
+        UInt64 deadline{0};
+        clock_interval_to_deadline(2, kSecondScale, &deadline);
+        thread_call_enter_delayed(g_vmProbeCall, deadline);
+    }
 
     if (this->attributes.isRenoir()) {
         if (!this->attributes.isGreenSardine() && this->devRevision == 0 && this->pciRevision >= 0x80

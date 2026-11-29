@@ -95,6 +95,11 @@ namespace VPF
         UInt32 groups = displayGroupBit(DisplayGroup::GLHwInfo) | displayGroupBit(DisplayGroup::GLDualQuad)
                         | displayGroupBit(DisplayGroup::KernelGFX9) | displayGroupBit(DisplayGroup::KernelScanout);
         if (major >= 23 && major <= 25) {
+            // 2026-11-24 Hermes 第二版：SubmitSafety 必须保留 —— 它是 Metal 提交的安全兜底，
+            // 撤掉后 RenderCore(SRD/LegacyBlend/Pipeline) 无兜底直挂，WindowServer 首次提交
+            // 即打死 GPU（09:47 那次启动黑屏，10:07 只用 -NRedOff 才起来，已实证）。
+            // 收敛范围改为运行期开关（UserPatchCoordinator::configureDisplay）：
+            //   -nredNoScratch / -nredNoLegacyBlend / -nredNoPipeline ...
             groups |= displayGroupBit(DisplayGroup::MetalRenderCore) | displayGroupBit(DisplayGroup::MetalScratch)
                       | displayGroupBit(DisplayGroup::MetalSubmitSafety);
         }

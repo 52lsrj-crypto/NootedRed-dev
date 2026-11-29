@@ -139,7 +139,27 @@ namespace UserPatchCoordinator
 
     void configureDisplay(const bool enabled, const UInt32 major)
     {
-        displayGroups = VPF::requestedGroupsForDisplayFix(enabled, major);
+        UInt32 groups = VPF::requestedGroupsForDisplayFix(enabled, major);
+        // 2026-11-24 Hermes: 运行期单组开关，避免每验一组就重编 kext + 重刷 ESP。
+        // 用法（NVRAM）：nvram boot-args="<原有> -nredNoScratch"
+        struct GroupSwitch
+        {
+            const char*      arg;
+            VPF::DisplayGroup group;
+        };
+        static const GroupSwitch switches[] = {
+            {"-nredNoGLHwInfo",      VPF::DisplayGroup::GLHwInfo      },
+            {"-nredNoGLDualQuad",    VPF::DisplayGroup::GLDualQuad    },
+            {"-nredNoRenderCore",    VPF::DisplayGroup::MetalRenderCore},
+            {"-nredNoScratch",       VPF::DisplayGroup::MetalScratch  },
+            {"-nredNoSubmitSafety",  VPF::DisplayGroup::MetalSubmitSafety},
+            {"-nredNoKernelGFX9",    VPF::DisplayGroup::KernelGFX9    },
+            {"-nredNoKernelScanout", VPF::DisplayGroup::KernelScanout },
+        };
+        for (const auto& sw : switches) {
+            if (checkKernelArgument(sw.arg)) { groups &= ~VPF::displayGroupBit(sw.group); }
+        }
+        displayGroups = groups;
         NRed::singleton().setProp32("NRedDisplayPlannerRevision", 1);
         NRed::singleton().setProp32("NRedDisplayPlannerRequested", displayGroups);
     }
