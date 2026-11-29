@@ -20,6 +20,7 @@
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <IOKit/IOTypes.h>
@@ -117,6 +118,47 @@ static const char* const kProbeKey[8][5] = {
     {"NRedVmProbe7PdbLo", "NRedVmProbe7PdbHi", "NRedVmProbe7WinLo", "NRedVmProbe7WinHi", "NRedVmProbe7Cntl"},
 };
 
+// ---- 物理内存读取（GA -> CPU PA）----
+// UMA：系统内存 GA>=0x400000000 时 CPU PA = GA-0x400000000（RAM 恰为 0x400000000）
+static bool nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
+{
+    if (ga < 0x400000000ULL) { return false; }
+    auto* md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(ga - 0x400000000ULL), len,
+                                                       kIODirectionNone);
+    if (md == nullptr) { return false; }
+    auto* map = md->map(kIOMemoryMapperNone);
+    if (map == nullptr) {
+        md->release();
+        return false;
+    }
+    memcpy(dst, reinterpret_cast<const void*>(map->getVirtualAddress()), len);
+    map->release();
+    md->release();
+    return true;
+}
+
+// ---- GMMU 四级页表遍历：VA -> PTE 原始项 + 最终物理页 ----
+struct NRedPteWalk { UInt64 l0, l1, l2, l3, pa{0}; bool ok{false}; };
+
+static NRedPteWalk nrdWalkVa(UInt64 pdb, UInt64 va)
+{
+    NRedPteWalk w{};
+    if (pdb == 0) { return w; }
+    const UInt32 i0 = (va >> 39) & 0x1FF, i1 = (va >> 30) & 0x1FF, i2 = (va >> 21) & 0x1FF, i3 = (va >> 12) & 0x1FF;
+    if (!nrdPhysRead(pdb + i0 * 8, &w.l0, 8) || w.l0 == 0 || (w.l0 & 1) == 0) { return w; }
+    if (!nrdPhysRead((w.l0 & 0x0000FFFFFFFFF000ULL) + i1 * 8, &w.l1, 8) || w.l1 == 0 || (w.l1 & 1) == 0) { return w; }
+    if (!nrdPhysRead((w.l1 & 0x0000FFFFFFFFF000ULL) + i2 * 8, &w.l2, 8) || w.l2 == 0 || (w.l2 & 1) == 0) { return w; }
+    if ((w.l2 & 0x80) != 0) {    // 2MB 大页
+        w.pa = (w.l2 & 0x0000FFFFFFE00000ULL) | (va & 0x1FFFFF);
+        w.ok = true;
+        return w;
+    }
+    if (!nrdPhysRead((w.l2 & 0x0000FFFFFFFFF000ULL) + i3 * 8, &w.l3, 8) || w.l3 == 0 || (w.l3 & 1) == 0) { return w; }
+    w.pa = (w.l3 & 0x0000FFFFFFFFF000ULL) | (va & 0xFFF);
+    w.ok  = true;
+    return w;
+}
+
 static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)
 {
     g_vmProbeTicks++;
@@ -143,6 +185,23 @@ void NRed::vmProbeDump(const char* const tag)
     this->setProp32("NRedVmProbeFbOff", this->readReg32(GC_BASE_0 + MC_VM_FB_OFFSET));
     this->setProp32("NRedVmProbeAgpBase", this->readReg32(GC_BASE_0 + 0x0984));
     this->setProp32("NRedVmProbeAgpTop", this->readReg32(GC_BASE_0 + 0x0982));
+
+    // 故障页 0x400001000（= GA 系统内存窗口 + 0x1000）：遍历所有存在页表的 VMID
+    static const char* const kPteKey[8][3] = {
+        {"NRedPte0L2Lo", "NRedPte0L3Lo", "NRedPte0PaLo"}, {"NRedPte1L2Lo", "NRedPte1L3Lo", "NRedPte1PaLo"},
+        {"NRedPte2L2Lo", "NRedPte2L3Lo", "NRedPte2PaLo"}, {"NRedPte3L2Lo", "NRedPte3L3Lo", "NRedPte3PaLo"},
+        {"NRedPte4L2Lo", "NRedPte4L3Lo", "NRedPte4PaLo"}, {"NRedPte5L2Lo", "NRedPte5L3Lo", "NRedPte5PaLo"},
+        {"NRedPte6L2Lo", "NRedPte6L3Lo", "NRedPte6PaLo"}, {"NRedPte7L2Lo", "NRedPte7L3Lo", "NRedPte7PaLo"},
+    };
+    for (UInt32 vm = 0; vm <= 7; vm++) {
+        const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
+                           this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
+        if (pdb == 0) { continue; }
+        const auto w = nrdWalkVa(pdb, 0x400001000ULL);
+        this->setProp32(kPteKey[vm][0], static_cast<UInt32>(w.l2 & 0xFFFFFFFF));
+        this->setProp32(kPteKey[vm][1], static_cast<UInt32>(w.l3 & 0xFFFFFFFF));
+        this->setProp32(kPteKey[vm][2], static_cast<UInt32>(w.pa & 0xFFFFFFFF));
+    }
 }
 
 void NRed::hwLateInit()
