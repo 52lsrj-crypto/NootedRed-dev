@@ -118,17 +118,24 @@ static const char* const kProbeKey[8][5] = {
     {"NRedVmProbe7PdbLo", "NRedVmProbe7PdbHi", "NRedVmProbe7WinLo", "NRedVmProbe7WinHi", "NRedVmProbe7Cntl"},
 };
 
-// ---- 物理内存读取（GA -> CPU PA）----
-// UMA：系统内存 GA>=0x400000000 时 CPU PA = GA-0x400000000（RAM 恰为 0x400000000）
-static bool nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
+// ---- 物理内存读取（GA -> CPU PA）：UMA，GA>=0x400000000 时 CPU PA = GA-0x400000000 ----
+static UInt32 g_physErr = 0;    // 1=地址越界 2=descriptor null 3=map null 0=ok
+static bool   nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
 {
-    if (ga < 0x400000000ULL) { return false; }
+    if (ga < 0x400000000ULL) {
+        g_physErr = 1;
+        return false;
+    }
     auto* md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(ga - 0x400000000ULL), len,
                                                        kIODirectionNone);
-    if (md == nullptr) { return false; }
+    if (md == nullptr) {
+        g_physErr = 2;
+        return false;
+    }
     auto* map = md->map(kIOMemoryMapperNone);
     if (map == nullptr) {
         md->release();
+        g_physErr = 3;
         return false;
     }
     memcpy(dst, reinterpret_cast<const void*>(map->getVirtualAddress()), len);
@@ -137,29 +144,33 @@ static bool nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
     return true;
 }
 
-// ---- GMMU 四级页表遍历：VA -> PTE 原始项 + 最终物理页 ----
-struct NRedPteWalk { UInt64 l0, l1, l2, l3, pa{0}; bool ok{false}; };
+struct NRedWalk {
+    UInt64 l0{0}, l1{0}, l2{0}, l3{0}, pa{0};
+    UInt32 code{0};    // 0=ok 4=l0读失败 5=l0无效 6=l1读失败 7=l1无效 8=l2读失败 9=l2无效 10=l3读失败 11=l3无效
+};
 
-static NRedPteWalk nrdWalkVa(UInt64 pdb, UInt64 va)
+static NRedWalk nrdWalkVa(UInt64 pdb, UInt64 va)
 {
-    NRedPteWalk w{};
-    if (pdb == 0) { return w; }
+    NRedWalk w{};
+    if (pdb == 0) { w.code = 99; return w; }
     const UInt32 i0 = (va >> 39) & 0x1FF, i1 = (va >> 30) & 0x1FF, i2 = (va >> 21) & 0x1FF, i3 = (va >> 12) & 0x1FF;
-    if (!nrdPhysRead(pdb + i0 * 8, &w.l0, 8) || w.l0 == 0 || (w.l0 & 1) == 0) { return w; }
-    if (!nrdPhysRead((w.l0 & 0x0000FFFFFFFFF000ULL) + i1 * 8, &w.l1, 8) || w.l1 == 0 || (w.l1 & 1) == 0) { return w; }
-    if (!nrdPhysRead((w.l1 & 0x0000FFFFFFFFF000ULL) + i2 * 8, &w.l2, 8) || w.l2 == 0 || (w.l2 & 1) == 0) { return w; }
-    if ((w.l2 & 0x80) != 0) {    // 2MB 大页
+    if (!nrdPhysRead(pdb + i0 * 8, &w.l0, 8)) { w.code = 4; return w; }
+    if ((w.l0 & 1) == 0) { w.code = 5; return w; }
+    if (!nrdPhysRead((w.l0 & 0x0000FFFFFFFFF000ULL) + i1 * 8, &w.l1, 8)) { w.code = 6; return w; }
+    if ((w.l1 & 1) == 0) { w.code = 7; return w; }
+    if (!nrdPhysRead((w.l1 & 0x0000FFFFFFFFF000ULL) + i2 * 8, &w.l2, 8)) { w.code = 8; return w; }
+    if ((w.l2 & 1) == 0) { w.code = 9; return w; }
+    if ((w.l2 & 0x80) != 0) {
         w.pa = (w.l2 & 0x0000FFFFFFE00000ULL) | (va & 0x1FFFFF);
-        w.ok = true;
         return w;
     }
-    if (!nrdPhysRead((w.l2 & 0x0000FFFFFFFFF000ULL) + i3 * 8, &w.l3, 8) || w.l3 == 0 || (w.l3 & 1) == 0) { return w; }
+    if (!nrdPhysRead((w.l2 & 0x0000FFFFFFFFF000ULL) + i3 * 8, &w.l3, 8)) { w.code = 10; return w; }
+    if ((w.l3 & 1) == 0) { w.code = 11; return w; }
     w.pa = (w.l3 & 0x0000FFFFFFFFF000ULL) | (va & 0xFFF);
-    w.ok  = true;
     return w;
 }
 
-static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)
+static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)
 {
     g_vmProbeTicks++;
     NRed::singleton().vmProbeDump("tick");
@@ -186,165 +197,50 @@ void NRed::vmProbeDump(const char* const tag)
     this->setProp32("NRedVmProbeAgpBase", this->readReg32(GC_BASE_0 + 0x0984));
     this->setProp32("NRedVmProbeAgpTop", this->readReg32(GC_BASE_0 + 0x0982));
 
-    // 故障页 0x400001000（= GA 系统内存窗口 + 0x1000）：遍历所有存在页表的 VMID
-    static const char* const kPteKey[8][3] = {
-        {"NRedPte0L2Lo", "NRedPte0L3Lo", "NRedPte0PaLo"}, {"NRedPte1L2Lo", "NRedPte1L3Lo", "NRedPte1PaLo"},
-        {"NRedPte2L2Lo", "NRedPte2L3Lo", "NRedPte2PaLo"}, {"NRedPte3L2Lo", "NRedPte3L3Lo", "NRedPte3PaLo"},
-        {"NRedPte4L2Lo", "NRedPte4L3Lo", "NRedPte4PaLo"}, {"NRedPte5L2Lo", "NRedPte5L3Lo", "NRedPte5PaLo"},
-        {"NRedPte6L2Lo", "NRedPte6L3Lo", "NRedPte6PaLo"}, {"NRedPte7L2Lo", "NRedPte7L3Lo", "NRedPte7PaLo"},
-    };
-    for (UInt32 vm = 0; vm <= 7; vm++) {
-        const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
-                           this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
-        if (pdb == 0) { continue; }
-        const auto w = nrdWalkVa(pdb, 0x400001000ULL);
-        this->setProp32(kPteKey[vm][0], static_cast<UInt32>(w.l2 & 0xFFFFFFFF));
-        this->setProp32(kPteKey[vm][1], static_cast<UInt32>(w.l3 & 0xFFFFFFFF));
-        this->setProp32(kPteKey[vm][2], static_cast<UInt32>(w.pa & 0xFFFFFFFF));
-    }
-}
-
-void NRed::hwLateInit()
-{
-    if (this->rmmio != nullptr) { return; }
-
-    this->iGPU->setMemoryEnable(true);
-    this->iGPU->setBusMasterEnable(true);
-
-    this->rmmio =
-        this->iGPU->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5, kIOMapInhibitCache | kIOMapAnywhere);
-    PANIC_COND(this->rmmio == nullptr || this->rmmio->getLength() == 0, "NRed", "Failed to map RMMIO");
-    this->rmmioPtr = reinterpret_cast<volatile UInt32*>(this->rmmio->getVirtualAddress());
-
-    const auto fbOffsetReg = this->readReg32(GC_BASE_0 + MC_VM_FB_OFFSET);
-    const auto strap0Reg   = this->readReg32(NBIO_BASE_2 + RCC_DEV0_EPF0_STRAP0);
-    if (fbOffsetReg == 0xFFFFFFFF || strap0Reg == 0xFFFFFFFF) {
-        this->setProp32("NRedHwLateInitReadFailed", 1);
-        SYSLOG("NRed", "hwLateInit: MMIO read failed (fbOffset=0x%X strap0=0x%X)", fbOffsetReg, strap0Reg);
-    }
-    if (fbOffsetReg != 0xFFFFFFFF) {
-        this->fbOffset = static_cast<UInt64>(fbOffsetReg & 0xFFFFFF) << 24;
-    }
-    if (strap0Reg != 0xFFFFFFFF) {
-        this->devRevision =
-            (strap0Reg & RCC_DEV0_EPF0_STRAP0_ATI_REV_ID_MASK) >> RCC_DEV0_EPF0_STRAP0_ATI_REV_ID_SHIFT;
-    }
-    SYSLOG("NRed", "hwLateInit: fbOffset=0x%llX devRevision=0x%X pciRevision=0x%X", this->fbOffset,
-           this->devRevision, this->pciRevision);
-
-    // ---- GMMU 探针：启动打一次，之后每 2s 一次共 80 次（覆盖 GL 首次 3D 提交/挂死窗口）----
-    this->vmProbeDump("boot");
-    g_vmProbeCall = thread_call_allocate(nredVmProbeTick, nullptr);
-    if (g_vmProbeCall != nullptr) {
-        UInt64 deadline{0};
-        clock_interval_to_deadline(3, kSecondScale, &deadline);
-        thread_call_enter_delayed(g_vmProbeCall, deadline);
-    }
-
-    if (this->attributes.isRenoir()) {
-        if (!this->attributes.isGreenSardine() && this->devRevision == 0 && this->pciRevision >= 0x80
-            && this->pciRevision <= 0x84)
-        {
-            this->attributes.setRenoirE();
+    // ---- 页表遍历结果打包成一块 Data：2 个 VA x 8 VMID x 11 个 u32，尾部附控制实验 ----
+    {
+        static UInt32 buf[2 * 8 * 11 + 6];
+        UInt32*       o = buf;
+        const UInt64  vas[2] = {0x400001000ULL, 0x400180000ULL};
+        for (UInt32 vi = 0; vi < 2; vi++) {
+            for (UInt32 vm = 0; vm <= 7; vm++) {
+                const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
+                                   this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
+                g_physErr         = 0;
+                const auto w      = nrdWalkVa(pdb, vas[vi]);
+                *o++              = static_cast<UInt32>(w.l0);
+                *o++              = static_cast<UInt32>(w.l0 >> 32);
+                *o++              = static_cast<UInt32>(w.l1);
+                *o++              = static_cast<UInt32>(w.l1 >> 32);
+                *o++              = static_cast<UInt32>(w.l2);
+                *o++              = static_cast<UInt32>(w.l2 >> 32);
+                *o++              = static_cast<UInt32>(w.l3);
+                *o++              = static_cast<UInt32>(w.l3 >> 32);
+                *o++              = static_cast<UInt32>(w.pa);
+                *o++              = static_cast<UInt32>(w.pa >> 32);
+                *o++              = (w.code << 8) | (g_physErr & 0xFF);
+            }
         }
-    }
-    else {
-        if (this->devRevision >= 0x8) {
-            this->attributes.setRaven2();
-            this->enumRevision = 0x79;
+        // 控制实验：证明物理读是否可用
+        UInt64 probe0{0}, probePdb{0};
+        g_physErr               = 0;
+        const bool ok0          = nrdPhysRead(0x400000000ULL, &probe0, 8);       // CPU PA 0（IVT/BIOS）
+        const UInt32 err0       = g_physErr;
+        const UInt64 pdb1       = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2)) << 32) |
+                            this->readReg32(GC_BASE_0 + 0x8EB + 2);
+        g_physErr  = 0;
+        const bool okP = nrdPhysRead(pdb1, &probePdb, 8);                        // VMID2 页表首项
+        const UInt32 errP = g_physErr;
+        *o++           = static_cast<UInt32>(probe0);
+        *o++           = static_cast<UInt32>(probe0 >> 32);
+        *o++           = static_cast<UInt32>(probePdb);
+        *o++           = static_cast<UInt32>(probePdb >> 32);
+        *o++           = (ok0 ? 1u : 0u) | (okP ? 2u : 0u) | (err0 << 8) | (errP << 16);
+        *o++           = static_cast<UInt32>(pdb1 >> 32);
+        auto* data = OSData::withBytes(buf, sizeof buf);
+        if (data != nullptr) {
+            this->iGPU->setProperty("NRedWalk", data);
+            data->release();
         }
-        else if (this->attributes.isPicasso()) {
-            this->enumRevision = 0x41;
-        }
-        else if (this->devRevision == 1) {
-            this->enumRevision = 0x20;
-        }
-        else {
-            this->enumRevision = 0x1;
-        }
-    }
-
-    const UInt8 attributesBits = (this->attributes.isPicasso() ? 1U : 0U) | (this->attributes.isRaven2() ? 2U : 0U)
-                                 | (this->attributes.isRenoir() ? 4U : 0U) | (this->attributes.isRenoirE() ? 8U : 0U)
-                                 | (this->attributes.isGreenSardine() ? 16U : 0U);
-    KernelDisplayEvidence::recordGFX9(this->deviceID, this->pciRevision, this->devRevision, this->enumRevision,
-                                      attributesBits, this->fbOffset);
-    KernelDisplayEvidence::publish();
-
-    DBGLOG("NRed", "deviceID = 0x%X", this->deviceID);
-    DBGLOG("NRed", "pciRevision = 0x%X", this->pciRevision);
-    DBGLOG("NRed", "fbOffset = 0x%llX", this->fbOffset);
-    DBGLOG("NRed", "devRevision = 0x%X", this->devRevision);
-    DBGLOG("NRed", "isPicasso = %s", this->attributes.isPicasso() ? "true" : "false");
-    DBGLOG("NRed", "isRaven2 = %s", this->attributes.isRaven2() ? "true" : "false");
-    DBGLOG("NRed", "isRenoir = %s", this->attributes.isRenoir() ? "true" : "false");
-    DBGLOG("NRed", "isGreenSardine = %s", this->attributes.isGreenSardine() ? "true" : "false");
-    DBGLOG("NRed", "enumRevision = 0x%X", this->enumRevision);
-}
-
-void NRed::processPatcher()
-{
-    const auto devInfo = DeviceInfo::create();
-    assert(devInfo != nullptr);
-
-    devInfo->processSwitchOff();
-
-    PANIC_COND(devInfo->videoBuiltin == nullptr, "NRed", "No iGPU detected by Lilu");
-    this->iGPU = OSDynamicCast(IOPCIDevice, devInfo->videoBuiltin);
-    PANIC_COND(WIOKit::readPCIConfigValue(this->iGPU, WIOKit::kIOPCIConfigVendorID) != WIOKit::VendorID::ATIAMD, "NRed",
-               "iGPU is not an AMD one");
-
-    WIOKit::renameDevice(this->iGPU, "IGPU");
-    WIOKit::awaitPublishing(this->iGPU);
-    UInt8 builtInBytes[] = {0x00};
-    this->iGPU->setProperty("built-in", builtInBytes, sizeof(builtInBytes));
-    char slotNameBytes[] = "built-in";
-    this->iGPU->setProperty("AAPL,slot-name", slotNameBytes, sizeof(slotNameBytes));
-    char hdaGfxBytes[] = "onboard-1";
-    this->iGPU->setProperty("hda-gfx", hdaGfxBytes, sizeof(hdaGfxBytes));
-
-    this->deviceID = static_cast<UInt16>(WIOKit::readPCIConfigValue(this->iGPU, WIOKit::kIOPCIConfigDeviceID));
-    switch (this->deviceID) {
-        case 0x15D8: {
-            this->attributes.setPicasso();
-        } break;
-        case 0x15DD: {
-        } break;
-        case 0x164C:
-        case 0x1636: {
-            this->attributes.setRenoir();
-            this->enumRevision = 0x91;
-        } break;
-        case 0x15E7:
-        case 0x1638: {
-            this->attributes.setRenoir();
-            this->attributes.setGreenSardine();
-            this->enumRevision = 0xA1;
-        } break;
-        default: PANIC("NRed", "Unknown device ID: 0x%X", this->deviceID);
-    }
-    this->pciRevision = static_cast<UInt8>(WIOKit::readPCIConfigValue(this->iGPU, WIOKit::kIOPCIConfigRevisionID));
-
-    char name[128];
-    for (size_t i = 0, ii = 0; i < devInfo->videoExternal.size(); i++) {
-        auto device = OSDynamicCast(IOPCIDevice, devInfo->videoExternal[i].video);
-        if (device == nullptr) { continue; }
-
-        snprintf(name, arrsize(name), "GFX%zu", ii++);
-        WIOKit::renameDevice(device, name);
-        WIOKit::awaitPublishing(device);
-    }
-
-    DeviceInfo::deleter(devInfo);
-}
-
-void NRed::setProp32(const char* const key, const UInt32 value) const { this->iGPU->setProperty(key, value, 32); }
-
-UInt32 NRed::readReg32(const UInt32 reg) const
-{
-    if ((reg * sizeof(UInt32)) < this->rmmio->getLength()) { return this->rmmioPtr[reg]; }
-    else {
-        this->rmmioPtr[PCIE_INDEX2] = reg;
-        return this->rmmioPtr[PCIE_DATA2];
     }
 }
