@@ -466,6 +466,9 @@ UInt64 X5000::wrapAdjustVRAMAddress(void* const self, const UInt64 addr)
 {
     auto ret = FunctionCast(wrapAdjustVRAMAddress, singleton().orgAdjustVRAMAddress)(self, addr);
     if (ret != addr) { return ret + NRed::singleton().getFbOffset(); }
+    // 实验（-NRedFbAlways）：原函数返回原值（判定为非 VRAM 地址）时也加 fbOffset。
+    // 依据：GL 首次 3D 提交 fault 页 0x400001000 与期望 0x410001000 之差 == fbOffset - GTT 窗口基。
+    if (checkKernelArgument("-NRedFbAlways")) { return ret + NRed::singleton().getFbOffset(); }
     return ret;
 }
 
