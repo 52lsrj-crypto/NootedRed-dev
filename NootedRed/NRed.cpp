@@ -219,6 +219,35 @@ void NRed::vmProbeDump(const char* const tag)
         this->setProp32("NRedWalkPdbLo", static_cast<UInt32>(pdb));
         this->setProp32("NRedWalkPdbHi", static_cast<UInt32>(pdb >> 32));
         this->setProp32("NRedWalkMask", walkedMask);
+
+        // ---- 在 IB 区域扫描写入 0x400001000 的命令包，命中就 dump 整页 ----
+        static UInt32 scan[1024];
+        UInt32        hit = 0;
+        for (UInt64 off = 0x140000; off < 0x1C0000 && hit == 0; off += 0x1000) {
+            g_physErr = 0;
+            if (!nrdPhysRead(0x400000000ULL + off, scan, sizeof scan)) { continue; }
+            for (UInt32 k = 0; k + 1 < 1024; k++) {
+                if (scan[k] == 0x00001000u && scan[k + 1] == 0x00000004u) {
+                    hit = static_cast<UInt32>(off) + k * 4;
+                    break;
+                }
+            }
+        }
+        this->setProp32("NRedIbHit", hit);
+        if (hit != 0) {
+            static UInt32 page[1024];
+            const UInt32  base = hit & ~0xFFFu;
+            g_physErr = 0;
+            if (nrdPhysRead(0x400000000ULL + base, page, sizeof page)) {
+                auto* d = OSData::withBytes(page, sizeof page);
+                if (d != nullptr) {
+                    this->iGPU->setProperty("NRedIbPage", d);
+                    d->release();
+                }
+                this->setProp32("NRedIbOff", hit - base);
+                this->setProp32("NRedIbBase", base);
+            }
+        }
     }
 }
 
