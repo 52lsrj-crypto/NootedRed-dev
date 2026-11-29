@@ -100,51 +100,49 @@ void NRed::init()
         nullptr);
 }
 
-// ---- GMMU 上下文只读探针（NV: 定位 VM Protection Fault @0x400001000 VMID4）----
-// 寄存器偏移取自 Linux amdgpu gc_9_0_offset.h（GFXHUB 块，每 context stride 2）：
-//   CNTL 0x880+vm / PDB 0x8EB+2vm / START 0x90B+2vm / END 0x92B+2vm（各 LO32,HI32）
+// ---- GMMU 上下文只读探针（定位 VM Protection Fault @0x400001000 VMID4）----
+// 偏移取自 Linux amdgpu gc_9_0_offset.h（GFXHUB）：CNTL 0x880+vm / PDB 0x8EB+2vm /
+// START 0x90B+2vm / END 0x92B+2vm（各 LO32,HI32）。常驻：每 3s 一次，属性为唯一输出通道。
 static thread_call_t g_vmProbeCall{nullptr};
 static UInt32         g_vmProbeTicks{0};
 
+static const char* const kProbeKey[8][5] = {
+    {"NRedVmProbe0PdbLo", "NRedVmProbe0PdbHi", "NRedVmProbe0WinLo", "NRedVmProbe0WinHi", "NRedVmProbe0Cntl"},
+    {"NRedVmProbe1PdbLo", "NRedVmProbe1PdbHi", "NRedVmProbe1WinLo", "NRedVmProbe1WinHi", "NRedVmProbe1Cntl"},
+    {"NRedVmProbe2PdbLo", "NRedVmProbe2PdbHi", "NRedVmProbe2WinLo", "NRedVmProbe2WinHi", "NRedVmProbe2Cntl"},
+    {"NRedVmProbe3PdbLo", "NRedVmProbe3PdbHi", "NRedVmProbe3WinLo", "NRedVmProbe3WinHi", "NRedVmProbe3Cntl"},
+    {"NRedVmProbe4PdbLo", "NRedVmProbe4PdbHi", "NRedVmProbe4WinLo", "NRedVmProbe4WinHi", "NRedVmProbe4Cntl"},
+    {"NRedVmProbe5PdbLo", "NRedVmProbe5PdbHi", "NRedVmProbe5WinLo", "NRedVmProbe5WinHi", "NRedVmProbe5Cntl"},
+    {"NRedVmProbe6PdbLo", "NRedVmProbe6PdbHi", "NRedVmProbe6WinLo", "NRedVmProbe6WinHi", "NRedVmProbe6Cntl"},
+    {"NRedVmProbe7PdbLo", "NRedVmProbe7PdbHi", "NRedVmProbe7WinLo", "NRedVmProbe7WinHi", "NRedVmProbe7Cntl"},
+};
+
 static void nredVmProbeTick(thread_call_param_t, thread_call_param_t)
 {
+    g_vmProbeTicks++;
     NRed::singleton().vmProbeDump("tick");
-    if (++g_vmProbeTicks < 80 && g_vmProbeCall != nullptr) {
+    if (g_vmProbeCall != nullptr) {
         UInt64 deadline{0};
-        clock_interval_to_deadline(2, kSecondScale, &deadline);
+        clock_interval_to_deadline(3, kSecondScale, &deadline);
         thread_call_enter_delayed(g_vmProbeCall, deadline);
     }
 }
 
 void NRed::vmProbeDump(const char* const tag)
 {
+    (void)tag;
     if (this->rmmioPtr == nullptr) { return; }
+    this->setProp32("NRedVmProbeTicks", g_vmProbeTicks);
     for (UInt32 vm = 0; vm <= 7; vm++) {
-        const auto cntl    = this->readReg32(GC_BASE_0 + 0x880 + vm);
-        const auto baseLo  = this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
-        const auto baseHi  = this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm);
-        const auto startLo = this->readReg32(GC_BASE_0 + 0x90B + 2 * vm);
-        const auto startHi = this->readReg32(GC_BASE_0 + 0x90C + 2 * vm);
-        const auto endLo   = this->readReg32(GC_BASE_0 + 0x92B + 2 * vm);
-        const auto endHi   = this->readReg32(GC_BASE_0 + 0x92C + 2 * vm);
-        SYSLOG("NRed", "vmprobe[%s] vm=%u cntl=0x%08X pdb=0x%08X%08X win=0x%08X%08X..0x%08X%08X", tag, vm, cntl, baseHi,
-               baseLo, startHi, startLo, endHi, endLo);
-        if (vm == 4) {
-            this->setProp32("NRedVmProbe4PdbLo", baseLo);
-            this->setProp32("NRedVmProbe4PdbHi", baseHi);
-            this->setProp32("NRedVmProbe4WinLo", startLo);
-            this->setProp32("NRedVmProbe4WinHi", endLo);
-            this->setProp32("NRedVmProbe4Cntl", cntl);
-        } else if (vm == 5) {
-            this->setProp32("NRedVmProbe5PdbLo", baseLo);
-            this->setProp32("NRedVmProbe5PdbHi", baseHi);
-            this->setProp32("NRedVmProbe5WinLo", startLo);
-            this->setProp32("NRedVmProbe5WinHi", endLo);
-            this->setProp32("NRedVmProbe5Cntl", cntl);
-        }
+        this->setProp32(kProbeKey[vm][0], this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm));
+        this->setProp32(kProbeKey[vm][1], this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm));
+        this->setProp32(kProbeKey[vm][2], this->readReg32(GC_BASE_0 + 0x90B + 2 * vm));
+        this->setProp32(kProbeKey[vm][3], this->readReg32(GC_BASE_0 + 0x92B + 2 * vm));
+        this->setProp32(kProbeKey[vm][4], this->readReg32(GC_BASE_0 + 0x880 + vm));
     }
-    SYSLOG("NRed", "vmprobe[%s] fbOffset=0x%llX fbOffReg=0x%08X", tag, this->fbOffset,
-           this->readReg32(GC_BASE_0 + MC_VM_FB_OFFSET));
+    this->setProp32("NRedVmProbeFbOff", this->readReg32(GC_BASE_0 + MC_VM_FB_OFFSET));
+    this->setProp32("NRedVmProbeAgpBase", this->readReg32(GC_BASE_0 + 0x0984));
+    this->setProp32("NRedVmProbeAgpTop", this->readReg32(GC_BASE_0 + 0x0982));
 }
 
 void NRed::hwLateInit()
@@ -180,7 +178,7 @@ void NRed::hwLateInit()
     g_vmProbeCall = thread_call_allocate(nredVmProbeTick, nullptr);
     if (g_vmProbeCall != nullptr) {
         UInt64 deadline{0};
-        clock_interval_to_deadline(2, kSecondScale, &deadline);
+        clock_interval_to_deadline(3, kSecondScale, &deadline);
         thread_call_enter_delayed(g_vmProbeCall, deadline);
     }
 
