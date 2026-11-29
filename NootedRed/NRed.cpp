@@ -220,32 +220,33 @@ void NRed::vmProbeDump(const char* const tag)
         this->setProp32("NRedWalkPdbHi", static_cast<UInt32>(pdb >> 32));
         this->setProp32("NRedWalkMask", walkedMask);
 
-        // ---- 在 IB 区域扫描写入 0x400001000 的命令包，命中就 dump 整页 ----
-        static UInt32 scan[1024];
-        UInt32        hit = 0;
-        for (UInt64 off = 0x1000; off < 0x200000 && hit == 0; off += 0x1000) {
-            g_physErr = 0;
-            if (!nrdPhysRead(0x400000000ULL + off, scan, sizeof scan)) { continue; }
-            for (UInt32 k = 0; k + 1 < 1024; k++) {
-                if (scan[k] == 0x00001000u && scan[k + 1] == 0x00000004u) {
-                    hit = static_cast<UInt32>(off) + k * 4;
-                    break;
-                }
+        // ---- 物理读可信度交叉验证：dump 4 个已知地址的整页 ----
+        static const UInt64 kPg[4]  = {0x00001000ULL, 0x00060000ULL, 0x00180000ULL, 0x0};
+        static const char*  kPgKey[4] = {"NRedPgA", "NRedPgB", "NRedPgC", "NRedPgD"};
+        static UInt32       pg[1024];
+        for (UInt32 i = 0; i < 4; i++) {
+            UInt64 pa = kPg[i];
+            if (i == 3) {    // 页表首页：取自当前 VMID 的 PDB
+                const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
+                                   this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
+                if (pdb < 0x400000000ULL) { continue; }
+                pa = pdb - 0x400000000ULL;
             }
-        }
-        this->setProp32("NRedIbHit", hit);
-        if (hit != 0) {
-            static UInt32 page[1024];
-            const UInt32  base = hit & ~0xFFFu;
             g_physErr = 0;
-            if (nrdPhysRead(0x400000000ULL + base, page, sizeof page)) {
-                auto* d = OSData::withBytes(page, sizeof page);
-                if (d != nullptr) {
-                    this->iGPU->setProperty("NRedIbPage", d);
-                    d->release();
-                }
-                this->setProp32("NRedIbOff", hit - base);
-                this->setProp32("NRedIbBase", base);
+            if (!nrdPhysRead(0x400000000ULL + pa, pg, sizeof pg)) {
+                this->setProp32(kPgKey[i], g_physErr ? g_physErr : 999);
+                continue;
+            }
+            this->setProp32(kPgKey[i], 1);
+            auto* d = OSData::withBytes(pg, sizeof pg);
+            if (d != nullptr) {
+                char key[24];
+                const char* k = kPgKey[i];
+                UInt32 j = 0;
+                for (; k[j] != 0 && j < 20; j++) { key[j] = k[j]; }
+                key[j] = 'P'; key[j + 1] = 0;
+                this->iGPU->setProperty(key, d);
+                d->release();
             }
         }
     }
