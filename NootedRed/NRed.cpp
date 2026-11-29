@@ -220,25 +220,20 @@ void NRed::vmProbeDump(const char* const tag)
         this->setProp32("NRedWalkPdbHi", static_cast<UInt32>(pdb >> 32));
         this->setProp32("NRedWalkMask", walkedMask);
 
-        // ---- 物理读可信度交叉验证：dump 4 个已知地址的整页 ----
-        static const UInt64 kPg[4]  = {0x00001000ULL, 0x00060000ULL, 0x00180000ULL, 0x0};
-        static const char*  kPgKey[4] = {"NRedPgA", "NRedPgB", "NRedPgC", "NRedPgD"};
-        static UInt32       pg[1024];
-        for (UInt32 i = 0; i < 4; i++) {
-            UInt64 pa = kPg[i];
-            if (i == 3) {    // 页表首页：取自当前 VMID 的 PDB
-                const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
-                                   this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
-                if (pdb < 0x400000000ULL) { continue; }
-                pa = pdb - 0x400000000ULL;
-            }
+        // ---- 低内存页 dump：把崩溃报告里出现过的 IB/环 页全取回 ----
+        static const UInt64 kPg[6] = {0x00001000ULL, 0x00060000ULL, 0x000A0000ULL,
+                                      0x00140000ULL, 0x00180000ULL, 0x001C0000ULL};
+        static const char*  kPgKey[6] = {"NRedQ0", "NRedQ1", "NRedQ2", "NRedQ3", "NRedQ4", "NRedQ5"};
+        static const UInt32 kPgLen = 0x800;
+        static UInt32       pg[0x800 / 4];
+        for (UInt32 i = 0; i < 6; i++) {
             g_physErr = 0;
-            if (!nrdPhysRead(0x400000000ULL + pa, pg, sizeof pg)) {
+            if (!nrdPhysRead(0x400000000ULL + kPg[i], pg, kPgLen)) {
                 this->setProp32(kPgKey[i], g_physErr ? g_physErr : 999);
                 continue;
             }
             this->setProp32(kPgKey[i], 1);
-            auto* d = OSData::withBytes(pg, sizeof pg);
+            auto* d = OSData::withBytes(pg, kPgLen);
             if (d != nullptr) {
                 char key[24];
                 const char* k = kPgKey[i];
