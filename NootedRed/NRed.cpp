@@ -120,12 +120,14 @@ static const char* const kProbeKey[8][5] = {
 };
 
 // ---- 物理内存读取（UMA：GA>=0x400000000 时 CPU PA = GA-0x400000000）----
-static UInt32 g_physErr = 0;    // 1=越界 2=descriptor null 3=map null
+// 安全约束：禁止读 <1MB 低位物理页（内核 pmap 映射非法会 panic）；地址必须落在 RAM 内
+static UInt32 g_physErr = 0;    // 1=越界/低位 2=descriptor null 3=map null 0=ok
 static bool   nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
 {
     if (ga < 0x400000000ULL) { g_physErr = 1; return false; }
-    auto* md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(ga - 0x400000000ULL), len,
-                                                       kIODirectionNone);
+    const UInt64 pa = ga - 0x400000000ULL;
+    if (pa < 0x100000ULL || pa + len > 0x3FFF00000ULL) { g_physErr = 1; return false; }
+    auto* md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa), len, kIODirectionNone);
     if (md == nullptr) { g_physErr = 2; return false; }
     auto* map = md->map(kIOMemoryMapperNone);
     if (map == nullptr) { md->release(); g_physErr = 3; return false; }
@@ -185,43 +187,38 @@ void NRed::vmProbeDump(const char* const tag)
     this->setProp32("NRedVmProbeAgpBase", this->readReg32(GC_BASE_0 + 0x0984));
     this->setProp32("NRedVmProbeAgpTop", this->readReg32(GC_BASE_0 + 0x0982));
 
-    // ---- 页表遍历打包成 Data：2 VA x 8 VMID x 11 u32 + 控制实验 6 u32 ----
-    {
-        static UInt32 buf[2 * 8 * 11 + 6];
-        UInt32*       o      = buf;
-        const UInt64  vas[2] = {0x400001000ULL, 0x400180000ULL};
-        for (UInt32 vi = 0; vi < 2; vi++) {
-            for (UInt32 vm = 0; vm <= 7; vm++) {
-                const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
-                                   this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
-                g_physErr   = 0;
-                const auto w = nrdWalkVa(pdb, vas[vi]);
-                *o++ = static_cast<UInt32>(w.l0);      *o++ = static_cast<UInt32>(w.l0 >> 32);
-                *o++ = static_cast<UInt32>(w.l1);      *o++ = static_cast<UInt32>(w.l1 >> 32);
-                *o++ = static_cast<UInt32>(w.l2);      *o++ = static_cast<UInt32>(w.l2 >> 32);
-                *o++ = static_cast<UInt32>(w.l3);      *o++ = static_cast<UInt32>(w.l3 >> 32);
-                *o++ = static_cast<UInt32>(w.pa);      *o++ = static_cast<UInt32>(w.pa >> 32);
-                *o++ = (w.code << 8) | (g_physErr & 0xFF);
-            }
+    // ---- 页表遍历：只对首次出现的图形 VMID(3..7) 各走一次，结果落平铺属性 ----
+    //      无 GL 上下文 => PDB=0 => 一次物理读都不做 => 开机路径零风险
+    static UInt32 walkedMask = 0;
+    for (UInt32 vm = 3; vm <= 7; vm++) {
+        const UInt64 pdb = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 2 * vm)) << 32) |
+                           this->readReg32(GC_BASE_0 + 0x8EB + 2 * vm);
+        if (pdb == 0 || (walkedMask & (1u << vm)) != 0) { continue; }
+        walkedMask |= (1u << vm);
+
+        g_physErr    = 0;
+        const auto wa = nrdWalkVa(pdb, 0x400001000ULL);    // 故障页
+        const UInt32 ea = g_physErr;
+        g_physErr    = 0;
+        const auto wb = nrdWalkVa(pdb, 0x400180000ULL);    // 对照：GL 的 IB
+        const UInt32 eb = g_physErr;
+
+        static const char* const kA[6] = {"NRedWalkA0", "NRedWalkA1", "NRedWalkA2",
+                                          "NRedWalkA3", "NRedWalkA4", "NRedWalkA5"};
+        static const char* const kB[6] = {"NRedWalkB0", "NRedWalkB1", "NRedWalkB2",
+                                          "NRedWalkB3", "NRedWalkB4", "NRedWalkB5"};
+        const UInt32 av[6] = {static_cast<UInt32>(wa.l0), static_cast<UInt32>(wa.l1), static_cast<UInt32>(wa.l2),
+                              static_cast<UInt32>(wa.l3), static_cast<UInt32>(wa.pa), (wa.code << 8) | ea};
+        const UInt32 bv[6] = {static_cast<UInt32>(wb.l0), static_cast<UInt32>(wb.l1), static_cast<UInt32>(wb.l2),
+                              static_cast<UInt32>(wb.l3), static_cast<UInt32>(wb.pa), (wb.code << 8) | eb};
+        for (UInt32 i = 0; i < 6; i++) {
+            this->setProp32(kA[i], av[i]);
+            this->setProp32(kB[i], bv[i]);
         }
-        UInt64       probe0{0}, probePdb{0};
-        g_physErr                = 0;
-        const bool   ok0         = nrdPhysRead(0x400000000ULL, &probe0, 8);    // CPU PA 0（BIOS IVT）
-        const UInt32 err0        = g_physErr;
-        const UInt64 pdb2        = (static_cast<UInt64>(this->readReg32(GC_BASE_0 + 0x8EC + 4)) << 32) |
-                            this->readReg32(GC_BASE_0 + 0x8EB + 4);
-        g_physErr                = 0;
-        const bool   okP         = nrdPhysRead(pdb2, &probePdb, 8);            // VMID2 页表首项
-        const UInt32 errP        = g_physErr;
-        *o++ = static_cast<UInt32>(probe0);        *o++ = static_cast<UInt32>(probe0 >> 32);
-        *o++ = static_cast<UInt32>(probePdb);      *o++ = static_cast<UInt32>(probePdb >> 32);
-        *o++ = (ok0 ? 1u : 0u) | (okP ? 2u : 0u) | (err0 << 8) | (errP << 16);
-        *o++ = static_cast<UInt32>(pdb2);
-        auto* data = OSData::withBytes(buf, sizeof buf);
-        if (data != nullptr) {
-            this->iGPU->setProperty("NRedWalk", data);
-            data->release();
-        }
+        this->setProp32("NRedWalkVm", vm);
+        this->setProp32("NRedWalkPdbLo", static_cast<UInt32>(pdb));
+        this->setProp32("NRedWalkPdbHi", static_cast<UInt32>(pdb >> 32));
+        this->setProp32("NRedWalkMask", walkedMask);
     }
 }
 
