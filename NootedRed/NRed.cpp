@@ -126,7 +126,7 @@ static bool   nrdPhysRead(UInt64 ga, void* dst, UInt32 len)
 {
     if (ga < 0x400000000ULL) { g_physErr = 1; return false; }
     const UInt64 pa = ga - 0x400000000ULL;
-    if (pa < 0x100000ULL || pa + len > 0x3FFF00000ULL) { g_physErr = 1; return false; }
+    if (pa < 0x1000ULL || pa + len > 0x3FFF00000ULL) { g_physErr = 1; return false; }   // 仅跳过物理 0 页
     auto* md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa), len, kIODirectionNone);
     if (md == nullptr) { g_physErr = 2; return false; }
     auto* map = md->map(kIOMemoryMapperNone);
@@ -223,7 +223,7 @@ void NRed::vmProbeDump(const char* const tag)
         // ---- 在 IB 区域扫描写入 0x400001000 的命令包，命中就 dump 整页 ----
         static UInt32 scan[1024];
         UInt32        hit = 0;
-        for (UInt64 off = 0x140000; off < 0x1C0000 && hit == 0; off += 0x1000) {
+        for (UInt64 off = 0x1000; off < 0x200000 && hit == 0; off += 0x1000) {
             g_physErr = 0;
             if (!nrdPhysRead(0x400000000ULL + off, scan, sizeof scan)) { continue; }
             for (UInt32 k = 0; k + 1 < 1024; k++) {
