@@ -41,6 +41,7 @@ class X5000
     mach_vm_address_t              orgObtainAccelChannelGroup{0};
     mach_vm_address_t              orgHwlConvertChipFamily{0};
     mach_vm_address_t              orgPM4SubmitCommandBuffer{0};
+    mach_vm_address_t              orgChannelAllocMem{0};
     void                           (*notifyGfxAccess)(void*){nullptr};
 
 public:
@@ -65,5 +66,6 @@ private:
     static UInt32 computeSubmitCommandBuffer(void* self, void* info);
     static bool   fixedGetDisplayInfo(AMDRadeonX5000_AMDHWDisplay* self, UInt32 fbIndex, bool isCRTEnabled,
                                       bool ignoreCRTOffsetCheck, IOFramebuffer* fb, FramebufferInfo* fbInfo);
+    static void   wrapChannelAllocMem(void* self);
     static void   fixedGetSurfaceInfo(AMDRadeonX5000_AMDHWAlignManager* self, AMD_SURFACE_INFO_STRUCT* pStruct);
 };

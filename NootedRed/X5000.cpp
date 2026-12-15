@@ -210,6 +210,15 @@ void X5000::processKext(KernelPatcher& patcher, const size_t id, const mach_vm_a
     }
     PANIC_COND(!routeOk, "X5000", "Failed to route symbols");
 
+    {
+        PenguinWizardry::PatternRouteRequest probeRequest{
+            "__ZN27AMDRadeonX5000_AMDHWChannel23allocateMemoryResourcesEv", wrapChannelAllocMem,
+            this->orgChannelAllocMem};
+        if (!probeRequest.route(patcher, id, slide, size)) {
+            SYSLOG("NRedProbe", "route allocateMemoryResources failed");
+        }
+    }
+
     if (checkKernelArgument("-NRedSurfaceOverride")) {
         NRed::singleton().setProp32("NRedSurfaceOverride", 1);
         PANIC_COND(!PenguinWizardry::PatternRouteRequest::routeAll(patcher, id, surfaceRequests, slide, size), "X5000",
@@ -470,6 +479,19 @@ UInt64 X5000::wrapAdjustVRAMAddress(void* const self, const UInt64 addr)
 }
 
 UInt32 X5000::returnZero() { return 0; }
+
+void X5000::wrapChannelAllocMem(void* const self)
+{
+    FunctionCast(wrapChannelAllocMem, singleton().orgChannelAllocMem)(self);
+    const auto engine = getMember<void*>(self, 0x20);
+    const auto ringId = getMember<UInt32>(self, 0xac);
+    const auto b0     = getMember<UInt64>(self, 0xb0);
+    const auto b8     = getMember<UInt64>(self, 0xb8);
+    const auto c8     = getMember<UInt64>(self, 0xc8);
+    const auto eng338 = engine != nullptr ? getMember<UInt64>(engine, 0x338) : 0ULL;
+    SYSLOG("NRedProbe", "chan=%p ring=%u engine=%p b0=0x%llx b8=0x%llx ts=0x%llx eng338=0x%llx", self, ringId, engine,
+           b0, b8, c8, eng338);
+}
 
 // Replaces SDMA1 field with SDMA0 because we don't have SDMA1
 // TODO: Investigate why this is needed.
