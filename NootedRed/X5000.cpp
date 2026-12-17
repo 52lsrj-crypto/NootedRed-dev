@@ -441,8 +441,6 @@ void* X5000::allocateAMDHWDisplay(void* const)
     return AMDRadeonX5000_AMDGFX9DCN1Display::gRTMetaClass.alloc();
 }
 
-static _Atomic UInt32 gGttFbOffsetHits{0};
-
 UInt64 X5000::wrapAdjustVRAMAddress(void* const self, const UInt64 addr)
 {
     auto ret = FunctionCast(wrapAdjustVRAMAddress, singleton().orgAdjustVRAMAddress)(self, addr);
@@ -452,10 +450,6 @@ UInt64 X5000::wrapAdjustVRAMAddress(void* const self, const UInt64 addr)
     // 内核自有的 timestamp frame 页（如 0x400001000）于是写进了新 VMID 页表里没有映射的 VA，
     // 首个 GL 提交挂 7~8s 后靠 ASIC 复位重映射才恢复。这里给 aperture 内未翻译的地址补 fbOffset。
     if (fbOffset != 0 && addr >= 0x400000000ULL && addr < 0x400000000ULL + fbOffset) {
-        auto const hits = __atomic_add_fetch(&gGttFbOffsetHits, 1, __ATOMIC_RELAXED);
-        if (hits <= 4 || (hits % 1024) == 0) {
-            NRed::singleton().setProp32("NRedGttFbOffsetHits", hits);
-        }
         return addr + fbOffset;
     }
     return ret;
